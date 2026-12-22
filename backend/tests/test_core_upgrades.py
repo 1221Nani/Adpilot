@@ -107,6 +107,8 @@ def test_cors_defaults_include_frontend_url_origin(monkeypatch):
     monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
     monkeypatch.setenv("FRONTEND_URL", "https://custom.example.org/Adpilot")
     origins = app_main.get_allowed_origins()
+    assert "https://adpilotai.online" in origins
+    assert "https://www.adpilotai.online" in origins
     assert "https://custom.example.org" in origins
     assert "https://1221nani.github.io" in origins
 

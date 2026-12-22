@@ -26,9 +26,11 @@ def get_allowed_origins() -> list[str]:
     if env_origins:
         return [o.strip().rstrip("/") for o in env_origins.split(",") if o.strip() and o.strip() != "*"]
     defaults = [
+        "https://adpilotai.online",
+        "https://www.adpilotai.online",
+        "https://1221nani.github.io",
         "http://localhost:5173",
         "http://localhost:3000",
-        "https://1221nani.github.io",
     ]
     frontend_url = os.getenv("FRONTEND_URL", "").strip()
     if frontend_url:
