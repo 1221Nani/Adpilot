@@ -4,14 +4,10 @@ import { api } from '../api/client'
 
 export default function ForgotPassword() {
   const [email, setEmail] = useState('')
-  const [resetToken, setResetToken] = useState('')
+  const [submitted, setSubmitted] = useState(false)
+  const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const [copied, setCopied] = useState(false)
-
-  const resetLink = resetToken
-    ? `${window.location.origin}/reset-password?token=${resetToken}`
-    : ''
 
   async function handleSubmit(e) {
     e.preventDefault()
@@ -19,18 +15,16 @@ export default function ForgotPassword() {
     setLoading(true)
     try {
       const data = await api.forgotPassword(email)
-      if (data.reset_token) setResetToken(data.reset_token)
+      setMessage(
+        data?.message ||
+          'If an account exists for that email, a password reset link has been sent.'
+      )
+      setSubmitted(true)
     } catch (err) {
       setError(err.message || 'Something went wrong')
     } finally {
       setLoading(false)
     }
-  }
-
-  function copyLink() {
-    navigator.clipboard.writeText(resetLink)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
   }
 
   return (
@@ -44,11 +38,11 @@ export default function ForgotPassword() {
             <span className="text-xl font-bold text-ink-50">AdPilot AI</span>
           </div>
           <h1 className="text-2xl font-bold text-ink-50">Reset your password</h1>
-          <p className="text-ink-500 mt-1">Enter your email to get a reset link</p>
+          <p className="text-ink-500 mt-1">Enter your email to receive a reset link</p>
         </div>
 
         <div className="bg-base-800 rounded-2xl shadow-sm border border-white/10 p-8">
-          {!resetToken ? (
+          {!submitted ? (
             <form onSubmit={handleSubmit} className="space-y-4">
               {error && (
                 <div className="bg-red-500/10 text-red-400 text-sm px-4 py-3 rounded-lg border border-red-500/20">
@@ -71,36 +65,17 @@ export default function ForgotPassword() {
                 disabled={loading}
                 className="w-full bg-aurora-blue hover:bg-aurora-cyan disabled:opacity-60 text-white font-medium py-2.5 rounded-lg transition-colors text-sm"
               >
-                {loading ? 'Generating...' : 'Generate reset link'}
+                {loading ? 'Sending...' : 'Send reset link'}
               </button>
             </form>
           ) : (
             <div className="space-y-4">
               <div className="bg-green-500/10 border border-green-500/20 rounded-lg px-4 py-3 text-sm text-green-400">
-                Reset link generated. It expires in 1 hour.
+                {message}
               </div>
-              <div>
-                <label className="block text-sm font-medium text-ink-300 mb-1.5">Your reset link</label>
-                <div className="flex gap-2">
-                  <input
-                    readOnly
-                    value={resetLink}
-                    className="flex-1 px-3 py-2.5 border border-white/10 rounded-lg text-xs bg-white/5 text-ink-300 truncate focus:outline-none"
-                  />
-                  <button
-                    onClick={copyLink}
-                    className="px-3 py-2.5 bg-white/10 hover:bg-white/10 text-ink-300 text-xs font-medium rounded-lg transition-colors whitespace-nowrap"
-                  >
-                    {copied ? 'Copied!' : 'Copy'}
-                  </button>
-                </div>
-              </div>
-              <Link
-                to={`/reset-password?token=${resetToken}`}
-                className="block w-full text-center bg-aurora-blue hover:bg-aurora-cyan text-white font-medium py-2.5 rounded-lg transition-colors text-sm"
-              >
-                Set new password
-              </Link>
+              <p className="text-xs text-ink-500 leading-relaxed">
+                Check your inbox (and spam folder). Links expire after 1 hour. If you don&apos;t receive an email on a self-hosted instance, ensure <code className="text-ink-300">RESEND_API_KEY</code> is configured on the backend.
+              </p>
             </div>
           )}
 

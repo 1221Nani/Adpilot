@@ -17,7 +17,8 @@ async function request(method, path, body) {
   const res = await fetch(`${BASE}${path}`, opts)
   if (res.status === 401) {
     localStorage.removeItem('adpilot_token')
-    window.location.href = '/login'
+    const base = (import.meta.env.BASE_URL || '/').replace(/\/$/, '')
+    window.location.href = `${base}/login`
     return
   }
   if (!res.ok) {
@@ -97,9 +98,10 @@ export const api = {
   getOptimizerCampaignCounts: () => get('/optimizer/campaign-counts'),
   getRecommendations: () => get('/optimizer/recommendations'),
   generateRecommendations: (statusFilter = 'all') => post(`/optimizer/generate?status_filter=${statusFilter}`),
-  applyRecommendation: (id) => post(`/optimizer/${id}/apply`),
+  applyRecommendation: (id, payload) => post(`/optimizer/${id}/apply`, payload),
   dismissRecommendation: (id) => post(`/optimizer/${id}/dismiss`),
   getHistory: () => get('/optimizer/history'),
+  getActionLog: (limit = 50) => get(`/optimizer/action-log?limit=${limit}`),
 
   // Competitors
   searchMetaLibrary: (data) => post('/competitors/meta/search', data),
@@ -119,7 +121,7 @@ export const api = {
   saveSettings: (data) => post('/settings', data),
   getConnectionStatus: () => get('/settings/status'),
   listGoogleAccounts: () => get('/settings/google/accounts'),
-  selectGoogleAccount: (data) => post('/settings/google/select-account', data),
+  selectSettingsGoogleAccount: (data) => post('/settings/google/select-account', data),
 
   // Meta OAuth
   metaConnect: () => get('/oauth/meta/connect'),
@@ -134,6 +136,7 @@ export const api = {
   googleDisconnect: () => post('/oauth/google/disconnect'),
 
   // Data Sync (pull real campaign + performance data from platforms)
+  getSyncStatus: () => get('/sync/status'),
   syncMeta: (days = 30) => post(`/sync/meta?days=${days}`),
   syncGoogle: (days = 30) => post(`/sync/google?days=${days}`),
   syncAll: (days = 30) => post(`/sync/all?days=${days}`),
@@ -177,5 +180,6 @@ export const api = {
   runAuditSkill: (skill, payload = {}) => post(`/audit/${skill}/run`, payload),
   getAuditResults: (skill = null) => get(`/audit/results${skill ? `?skill=${skill}` : ''}`),
   getAuditResult: (id) => get(`/audit/results/${id}`),
+  addNegativeKeywords: (payload) => post('/audit/negative-keywords', payload),
 
 }

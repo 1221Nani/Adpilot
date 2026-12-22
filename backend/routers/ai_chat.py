@@ -12,7 +12,7 @@ import anthropic
 from database import get_db
 from models import Campaign, PerformanceMetric, User
 from auth import get_current_user
-from utils import get_user_settings_dict
+from utils import get_user_settings_dict, log_action
 
 logger = logging.getLogger(__name__)
 
@@ -280,41 +280,95 @@ async def run_tool(name: str, inputs: dict, db: AsyncSession, user_id: int) -> d
         return {"campaigns": overview, "total": len(overview)}
 
     elif name == "pause_campaign":
+        from routers.campaigns import _push_status_to_platform
         result = await db.execute(
             select(Campaign).where(Campaign.id == inputs["campaign_id"], Campaign.user_id == user_id)
         )
         campaign = result.scalar_one_or_none()
         if not campaign:
             return {"error": f"Campaign {inputs['campaign_id']} not found"}
+        if campaign.platform_id:
+            settings = await get_user_settings_dict(db, user_id)
+            try:
+                await _push_status_to_platform(campaign, "paused", settings)
+            except Exception as e:
+                await log_action(
+                    db, user_id, source="ai_chat", action="pause_campaign",
+                    status="failed", campaign_id=campaign.id,
+                    details={"error": str(e), "reason": inputs.get("reason")}, commit=True,
+                )
+                return {"error": f"Failed to pause '{campaign.name}' on {campaign.platform.capitalize()} Ads: {e}. Local status unchanged."}
         campaign.status = "paused"
         campaign.updated_at = datetime.utcnow()
+        await log_action(
+            db, user_id, source="ai_chat", action="pause_campaign",
+            campaign_id=campaign.id,
+            details={"reason": inputs.get("reason"), "pushed_live": bool(campaign.platform_id)},
+        )
         await db.commit()
-        return {"success": True, "campaign": campaign.name, "new_status": "paused"}
+        return {"success": True, "campaign": campaign.name, "new_status": "paused", "pushed_live": bool(campaign.platform_id)}
 
     elif name == "activate_campaign":
+        from routers.campaigns import _push_status_to_platform
         result = await db.execute(
             select(Campaign).where(Campaign.id == inputs["campaign_id"], Campaign.user_id == user_id)
         )
         campaign = result.scalar_one_or_none()
         if not campaign:
             return {"error": f"Campaign {inputs['campaign_id']} not found"}
+        if campaign.platform_id:
+            settings = await get_user_settings_dict(db, user_id)
+            try:
+                await _push_status_to_platform(campaign, "active", settings)
+            except Exception as e:
+                await log_action(
+                    db, user_id, source="ai_chat", action="activate_campaign",
+                    status="failed", campaign_id=campaign.id,
+                    details={"error": str(e), "reason": inputs.get("reason")}, commit=True,
+                )
+                return {"error": f"Failed to activate '{campaign.name}' on {campaign.platform.capitalize()} Ads: {e}. Local status unchanged."}
         campaign.status = "active"
         campaign.updated_at = datetime.utcnow()
+        await log_action(
+            db, user_id, source="ai_chat", action="activate_campaign",
+            campaign_id=campaign.id,
+            details={"reason": inputs.get("reason"), "pushed_live": bool(campaign.platform_id)},
+        )
         await db.commit()
-        return {"success": True, "campaign": campaign.name, "new_status": "active"}
+        return {"success": True, "campaign": campaign.name, "new_status": "active", "pushed_live": bool(campaign.platform_id)}
 
     elif name == "update_campaign_budget":
+        from routers.campaigns import _push_budget_to_platform
         result = await db.execute(
             select(Campaign).where(Campaign.id == inputs["campaign_id"], Campaign.user_id == user_id)
         )
         campaign = result.scalar_one_or_none()
         if not campaign:
             return {"error": f"Campaign {inputs['campaign_id']} not found"}
+        new_budget = float(inputs["new_budget"])
+        if new_budget <= 0:
+            return {"error": "new_budget must be greater than 0"}
         old_budget = campaign.daily_budget
-        campaign.daily_budget = inputs["new_budget"]
+        if campaign.platform_id:
+            settings = await get_user_settings_dict(db, user_id)
+            try:
+                await _push_budget_to_platform(campaign, new_budget, settings)
+            except Exception as e:
+                await log_action(
+                    db, user_id, source="ai_chat", action="update_budget",
+                    status="failed", campaign_id=campaign.id,
+                    details={"error": str(e), "old_budget": old_budget, "new_budget": new_budget}, commit=True,
+                )
+                return {"error": f"Failed to update budget for '{campaign.name}' on {campaign.platform.capitalize()} Ads: {e}. Local budget unchanged."}
+        campaign.daily_budget = new_budget
         campaign.updated_at = datetime.utcnow()
+        await log_action(
+            db, user_id, source="ai_chat", action="update_budget",
+            campaign_id=campaign.id,
+            details={"old_budget": old_budget, "new_budget": new_budget, "reason": inputs.get("reason"), "pushed_live": bool(campaign.platform_id)},
+        )
         await db.commit()
-        return {"success": True, "campaign": campaign.name, "old_budget": old_budget, "new_budget": inputs["new_budget"]}
+        return {"success": True, "campaign": campaign.name, "old_budget": old_budget, "new_budget": new_budget, "pushed_live": bool(campaign.platform_id)}
 
     elif name == "create_campaign":
         camp_name = inputs["name"].strip()
@@ -345,7 +399,6 @@ async def run_tool(name: str, inputs: dict, db: AsyncSession, user_id: int) -> d
         }
 
     elif name == "push_campaign_live":
-        from utils import get_user_settings_dict
         from services import MetaAdsService, GoogleAdsService
         from routers.campaigns import _meta_objective
 
@@ -374,8 +427,14 @@ async def run_tool(name: str, inputs: dict, db: AsyncSession, user_id: int) -> d
                     budget_micros=int(campaign.daily_budget * 1_000_000),
                 )
                 campaign.platform_id = push_result.get("results", [{}])[0].get("resourceName")
-            campaign.status = "active"
+            # Both platforms create campaigns in a PAUSED state — reflect that honestly locally.
+            campaign.status = "paused"
             campaign.updated_at = datetime.utcnow()
+            await log_action(
+                db, user_id, source="ai_chat", action="push_campaign_live",
+                campaign_id=campaign.id,
+                details={"platform": campaign.platform, "platform_id": campaign.platform_id},
+            )
             await db.commit()
             return {
                 "success": True,
@@ -383,7 +442,8 @@ async def run_tool(name: str, inputs: dict, db: AsyncSession, user_id: int) -> d
                 "name": campaign.name,
                 "platform": campaign.platform,
                 "platform_id": campaign.platform_id,
-                "message": f"Campaign '{campaign.name}' has been pushed live to {campaign.platform.capitalize()} Ads. It is now active (paused in the platform until you enable it).",
+                "status": "paused",
+                "message": f"Campaign '{campaign.name}' has been created on {campaign.platform.capitalize()} Ads in PAUSED state. Enable it from Campaigns when ready.",
             }
         except Exception as e:
             return {
@@ -418,7 +478,6 @@ async def run_tool(name: str, inputs: dict, db: AsyncSession, user_id: int) -> d
         }
 
     elif name == "search_competitor_ads":
-        from utils import get_user_settings_dict
         from services import MetaAdsService
 
         settings = await get_user_settings_dict(db, user_id)

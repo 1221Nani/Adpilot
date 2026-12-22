@@ -21,11 +21,32 @@ from auth import get_current_user
 
 app = FastAPI(title="AdPilot AI", version="2.0.0")
 
-ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",")
+def get_allowed_origins() -> list[str]:
+    env_origins = os.getenv("ALLOWED_ORIGINS", "").strip()
+    if env_origins:
+        return [o.strip().rstrip("/") for o in env_origins.split(",") if o.strip() and o.strip() != "*"]
+    defaults = [
+        "http://localhost:5173",
+        "http://localhost:3000",
+        "https://1221nani.github.io",
+    ]
+    frontend_url = os.getenv("FRONTEND_URL", "").strip()
+    if frontend_url:
+        # Extract origin (scheme + host[:port]) in case FRONTEND_URL includes a path like /Adpilot
+        from urllib.parse import urlsplit
+        parsed = urlsplit(frontend_url)
+        if parsed.scheme and parsed.netloc:
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            if origin not in defaults:
+                defaults.append(origin)
+    return defaults
+
+
+ALLOWED_ORIGINS = get_allowed_origins()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

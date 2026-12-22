@@ -670,3 +670,41 @@ class GoogleAdsService:
             )
             self._raise_detailed(r)
             return r.json()
+
+    async def add_campaign_negative_keywords(
+        self,
+        campaign_resource: str,
+        keywords: list[str],
+        match_type: str = "PHRASE",
+    ) -> dict:
+        """Add one or more campaign-level negative keywords in Google Ads."""
+        if not self._is_configured():
+            raise ValueError("Google Ads not configured")
+        cleaned = [k.strip() for k in keywords if k and k.strip()]
+        if not cleaned:
+            raise ValueError("No negative keywords provided")
+        mt = match_type.upper()
+        if mt not in ("EXACT", "PHRASE", "BROAD"):
+            raise ValueError("match_type must be EXACT, PHRASE, or BROAD")
+
+        resource_name = self._campaign_resource_name(campaign_resource)
+        headers = await self._headers()
+        operations = [
+            {
+                "create": {
+                    "campaign": resource_name,
+                    "negative": True,
+                    "keyword": {"text": kw, "matchType": mt},
+                }
+            }
+            for kw in cleaned
+        ]
+        async with httpx.AsyncClient() as client:
+            r = await client.post(
+                f"{self.BASE_URL}/customers/{self.customer_id}/campaignCriteria:mutate",
+                headers=headers,
+                json={"operations": operations},
+            )
+            self._raise_detailed(r)
+            return r.json()
+

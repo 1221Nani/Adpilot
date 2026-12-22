@@ -581,3 +581,68 @@ async def run_skill(
     await db.commit()
     await db.refresh(row)
     return _result_to_dict(row)
+
+
+class NegativeKeywordsRequest(BaseModel):
+    campaign_name: str
+    keywords: list[str]
+    match_type: str = "PHRASE"
+
+
+@router.post("/negative-keywords")
+async def add_negative_keywords(
+    payload: NegativeKeywordsRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Push wasted search terms directly to a Google Ads campaign as negative keywords."""
+    from models import Campaign
+    from utils import log_action
+
+    cleaned = [k.strip() for k in payload.keywords if k and k.strip()]
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Provide at least one keyword.")
+
+    res = await db.execute(
+        select(Campaign).where(
+            Campaign.user_id == current_user.id,
+            Campaign.platform == "google",
+            Campaign.name == payload.campaign_name,
+        )
+    )
+    campaign = res.scalar_one_or_none()
+    if not campaign or not campaign.platform_id:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Synced Google campaign '{payload.campaign_name}' not found. Run Sync first.",
+        )
+
+    settings = await get_user_settings_dict(db, current_user.id)
+    google = GoogleAdsService(settings=settings)
+    try:
+        result = await google.add_campaign_negative_keywords(
+            campaign.platform_id, cleaned, match_type=payload.match_type
+        )
+    except Exception as e:
+        await log_action(
+            db, current_user.id, source="audit", action="add_negative_keywords",
+            status="failed", campaign_id=campaign.id,
+            details={"keywords": cleaned, "match_type": payload.match_type, "error": str(e)},
+            commit=True,
+        )
+        raise HTTPException(status_code=502, detail=f"Failed to add negative keywords: {e}")
+
+    await log_action(
+        db, current_user.id, source="audit", action="add_negative_keywords",
+        campaign_id=campaign.id,
+        details={"keywords": cleaned, "match_type": payload.match_type},
+        commit=True,
+    )
+    return {
+        "ok": True,
+        "campaign_name": campaign.name,
+        "added_count": len(result.get("results", cleaned)),
+        "keywords": cleaned,
+        "match_type": payload.match_type.upper(),
+    }
+

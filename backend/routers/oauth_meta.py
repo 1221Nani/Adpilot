@@ -28,21 +28,16 @@ def _frontend_url() -> str:
     return os.getenv("FRONTEND_URL", "http://localhost:5173")
 
 
+from datetime import datetime
+from utils import get_user_settings_dict, upsert_user_setting, delete_user_settings
+
+
 async def _get_settings(db: AsyncSession, user_id: int) -> dict:
-    result = await db.execute(select(AppSetting).where(AppSetting.user_id == user_id))
-    return {s.key: s.value for s in result.scalars().all() if s.value}
+    return await get_user_settings_dict(db, user_id)
 
 
-async def _upsert(db: AsyncSession, user_id: int, key: str, value: str):
-    result = await db.execute(
-        select(AppSetting).where(AppSetting.user_id == user_id, AppSetting.key == key)
-    )
-    existing = result.scalar_one_or_none()
-    if existing:
-        existing.value = value
-    else:
-        db.add(AppSetting(user_id=user_id, key=key, value=value, is_secret=True))
-    await db.commit()
+async def _upsert(db: AsyncSession, user_id: int, key: str, value: str, *, is_secret: bool = True):
+    await upsert_user_setting(db, user_id, key, value, is_secret=is_secret, commit=True)
 
 
 def _app_creds(settings: dict) -> tuple[str, str]:
@@ -121,6 +116,7 @@ async def meta_callback(
         long_token = r2.json().get("access_token", short_token) if r2.status_code == 200 else short_token
 
     await _upsert(db, user_id, "META_ACCESS_TOKEN", long_token)
+    await _upsert(db, user_id, "META_TOKEN_ISSUED_AT", datetime.utcnow().isoformat(), is_secret=False)
 
     return RedirectResponse(f"{front}/oauth-callback?meta=connected")
 
@@ -175,12 +171,15 @@ async def meta_disconnect(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    for key in ["META_ACCESS_TOKEN", "META_AD_ACCOUNT_ID", "META_SELECTED_ACCOUNT_NAME", "META_OAUTH_STATE"]:
-        result = await db.execute(
-            select(AppSetting).where(AppSetting.user_id == current_user.id, AppSetting.key == key)
-        )
-        setting = result.scalar_one_or_none()
-        if setting:
-            await db.delete(setting)
-    await db.commit()
+    await delete_user_settings(
+        db,
+        current_user.id,
+        [
+            "META_ACCESS_TOKEN",
+            "META_AD_ACCOUNT_ID",
+            "META_SELECTED_ACCOUNT_NAME",
+            "META_OAUTH_STATE",
+            "META_TOKEN_ISSUED_AT",
+        ],
+    )
     return {"ok": True}

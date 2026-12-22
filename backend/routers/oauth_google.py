@@ -27,21 +27,15 @@ def _frontend_url() -> str:
     return os.getenv("FRONTEND_URL", "http://localhost:5173")
 
 
+from utils import get_user_settings_dict, upsert_user_setting, delete_user_settings
+
+
 async def _get_settings(db: AsyncSession, user_id: int) -> dict:
-    result = await db.execute(select(AppSetting).where(AppSetting.user_id == user_id))
-    return {s.key: s.value for s in result.scalars().all() if s.value}
+    return await get_user_settings_dict(db, user_id)
 
 
-async def _upsert(db: AsyncSession, user_id: int, key: str, value: str):
-    result = await db.execute(
-        select(AppSetting).where(AppSetting.user_id == user_id, AppSetting.key == key)
-    )
-    existing = result.scalar_one_or_none()
-    if existing:
-        existing.value = value
-    else:
-        db.add(AppSetting(user_id=user_id, key=key, value=value, is_secret=True))
-    await db.commit()
+async def _upsert(db: AsyncSession, user_id: int, key: str, value: str, *, is_secret: bool = True):
+    await upsert_user_setting(db, user_id, key, value, is_secret=is_secret, commit=True)
 
 
 def _app_creds(settings: dict) -> tuple[str, str]:

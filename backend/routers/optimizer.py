@@ -180,35 +180,100 @@ async def generate_recommendations(
     return {"recommendations": saved, "message": summary}
 
 
+from pydantic import BaseModel
+
+
+class ApplyRecommendationRequest(BaseModel):
+    new_budget: Optional[float] = None
+    reactivate: bool = False
+
+
 @router.post("/{rec_id}/apply")
 async def apply_recommendation(
     rec_id: int,
+    payload: Optional[ApplyRecommendationRequest] = None,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    from routers.campaigns import _push_budget_to_platform
+    from utils import log_action
+
     rec = await _get_owned(db, rec_id, current_user.id)
     action_taken = None
+    settings = await get_user_settings_dict(db, current_user.id)
+    body = payload or ApplyRecommendationRequest()
 
-    # Only "pause" recommendations map to an unambiguous, safe automatic action.
-    # Budget-scaling / reactivate / creative / targeting recommendations are worded
-    # as advice with fuzzy ranges (e.g. "increase 20-30%"), not exact values — applying
-    # those automatically would mean guessing a specific change to real ad spend
-    # without the user confirming the number, so those remain advisory-only for now.
-    if rec.type == "pause" and rec.campaign_id:
-        result = await db.execute(select(Campaign).where(Campaign.id == rec.campaign_id, Campaign.user_id == current_user.id))
+    if rec.campaign_id:
+        result = await db.execute(
+            select(Campaign).where(Campaign.id == rec.campaign_id, Campaign.user_id == current_user.id)
+        )
         campaign = result.scalar_one_or_none()
-        if campaign and campaign.status != "paused":
-            settings = await get_user_settings_dict(db, current_user.id)
-            try:
-                await _push_status_to_platform(campaign, "paused", settings)
-            except Exception as e:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Failed to pause campaign on {campaign.platform.capitalize()} Ads: {str(e)}. Recommendation not marked applied."
-                )
-            campaign.status = "paused"
-            campaign.updated_at = datetime.utcnow()
-            action_taken = f"Paused '{campaign.name}' on {campaign.platform.capitalize()} Ads."
+    else:
+        campaign = None
+
+    if rec.type == "pause" and campaign and campaign.status != "paused":
+        try:
+            await _push_status_to_platform(campaign, "paused", settings)
+        except Exception as e:
+            await log_action(
+                db, current_user.id, source="optimizer", action="pause_campaign",
+                status="failed", campaign_id=campaign.id, details={"rec_id": rec.id, "error": str(e)}, commit=True,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to pause campaign on {campaign.platform.capitalize()} Ads: {str(e)}. Recommendation not marked applied.",
+            )
+        campaign.status = "paused"
+        campaign.updated_at = datetime.utcnow()
+        action_taken = f"Paused '{campaign.name}' on {campaign.platform.capitalize()} Ads."
+        await log_action(
+            db, current_user.id, source="optimizer", action="pause_campaign",
+            campaign_id=campaign.id, details={"rec_id": rec.id, "pushed_live": bool(campaign.platform_id)},
+        )
+    elif rec.type == "budget" and campaign and body.new_budget is not None:
+        if body.new_budget <= 0:
+            raise HTTPException(status_code=400, detail="new_budget must be greater than 0")
+        old_budget = campaign.daily_budget
+        try:
+            await _push_budget_to_platform(campaign, body.new_budget, settings)
+        except Exception as e:
+            await log_action(
+                db, current_user.id, source="optimizer", action="update_budget",
+                status="failed", campaign_id=campaign.id,
+                details={"rec_id": rec.id, "old_budget": old_budget, "new_budget": body.new_budget, "error": str(e)},
+                commit=True,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to update budget on {campaign.platform.capitalize()} Ads: {str(e)}. Recommendation not marked applied.",
+            )
+        campaign.daily_budget = body.new_budget
+        campaign.updated_at = datetime.utcnow()
+        action_taken = f"Updated '{campaign.name}' budget from {old_budget:.2f} to {body.new_budget:.2f} on {campaign.platform.capitalize()} Ads."
+        await log_action(
+            db, current_user.id, source="optimizer", action="update_budget",
+            campaign_id=campaign.id,
+            details={"rec_id": rec.id, "old_budget": old_budget, "new_budget": body.new_budget, "pushed_live": bool(campaign.platform_id)},
+        )
+    elif rec.type == "budget" and campaign and body.reactivate and campaign.status == "paused":
+        try:
+            await _push_status_to_platform(campaign, "active", settings)
+        except Exception as e:
+            await log_action(
+                db, current_user.id, source="optimizer", action="activate_campaign",
+                status="failed", campaign_id=campaign.id, details={"rec_id": rec.id, "error": str(e)}, commit=True,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to reactivate campaign on {campaign.platform.capitalize()} Ads: {str(e)}. Recommendation not marked applied.",
+            )
+        campaign.status = "active"
+        campaign.updated_at = datetime.utcnow()
+        action_taken = f"Reactivated '{campaign.name}' on {campaign.platform.capitalize()} Ads."
+        await log_action(
+            db, current_user.id, source="optimizer", action="activate_campaign",
+            campaign_id=campaign.id, details={"rec_id": rec.id, "pushed_live": bool(campaign.platform_id)},
+        )
 
     rec.status = "applied"
     await db.commit()
@@ -242,6 +307,34 @@ async def get_history(
         .limit(50)
     )
     return [_rec_to_dict(r) for r in result.scalars().all()]
+
+
+@router.get("/action-log")
+async def get_action_log(
+    limit: int = Query(50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from models import ActionLog
+    result = await db.execute(
+        select(ActionLog)
+        .where(ActionLog.user_id == current_user.id)
+        .order_by(ActionLog.created_at.desc())
+        .limit(limit)
+    )
+    rows = result.scalars().all()
+    return [
+        {
+            "id": r.id,
+            "campaign_id": r.campaign_id,
+            "source": r.source,
+            "action": r.action,
+            "status": r.status,
+            "details": r.details,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
 
 
 async def _get_owned(db: AsyncSession, rec_id: int, user_id: int) -> OptimizerRecommendation:

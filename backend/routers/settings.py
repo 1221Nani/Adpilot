@@ -1,3 +1,4 @@
+from datetime import datetime
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -9,6 +10,7 @@ from database import get_db
 from models import AppSetting, User
 from services import MetaAdsService, GoogleAdsService, AnthropicService, ImageGenService, VideoGenService
 from auth import get_current_user
+from utils import get_user_settings_dict, upsert_user_setting
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -48,10 +50,7 @@ async def get_settings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(AppSetting).where(AppSetting.user_id == current_user.id)
-    )
-    db_settings = {s.key: s.value for s in result.scalars().all()}
+    db_settings = await get_user_settings_dict(db, current_user.id)
 
     response = {}
     for key in SECRET_KEYS:
@@ -72,20 +71,22 @@ async def save_settings(
     for key, value in data.items():
         if not value or value.startswith("***") or "***" in value:
             continue
-        result = await db.execute(
-            select(AppSetting).where(
-                AppSetting.user_id == current_user.id,
-                AppSetting.key == key,
-            )
-        )
-        existing = result.scalar_one_or_none()
-        if existing:
-            existing.value = value
-        else:
-            db.add(AppSetting(user_id=current_user.id, key=key, value=value, is_secret=True))
+        await upsert_user_setting(db, current_user.id, key, value, is_secret=True, commit=False)
 
     await db.commit()
     return {"ok": True, "message": "Settings saved successfully"}
+
+
+def _meta_token_expiry_days(settings: dict) -> Optional[int]:
+    issued_at = settings.get("META_TOKEN_ISSUED_AT")
+    if not issued_at:
+        return None
+    try:
+        dt = datetime.fromisoformat(issued_at)
+        remaining = 60 - (datetime.utcnow() - dt).days
+        return max(remaining, 0)
+    except Exception:
+        return None
 
 
 @router.get("/status")
@@ -93,10 +94,7 @@ async def get_connection_status(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(AppSetting).where(AppSetting.user_id == current_user.id)
-    )
-    settings = {s.key: s.value for s in result.scalars().all() if s.value}
+    settings = await get_user_settings_dict(db, current_user.id)
 
     # Fall back to .env for any missing keys so status reflects reality
     for key in [
@@ -113,15 +111,25 @@ async def get_connection_status(
 
     meta_svc = MetaAdsService(settings=settings)
     selected_name = settings.get("META_SELECTED_ACCOUNT_NAME")
+    expiry_days = _meta_token_expiry_days(settings)
     if meta_svc._is_configured():
         try:
             info = await meta_svc.get_ad_account_info()
             account_label = selected_name or (info.get("name") if info else "Connected")
-            statuses["meta"] = {"connected": True, "account": account_label}
+            statuses["meta"] = {
+                "connected": True,
+                "account": account_label,
+                "token_expires_in_days": expiry_days,
+                "currency": info.get("currency") if info else settings.get("META_CURRENCY"),
+            }
         except Exception as e:
             statuses["meta"] = {"connected": False, "error": str(e)}
     elif settings.get("META_ACCESS_TOKEN"):
-        statuses["meta"] = {"connected": True, "account": selected_name or "Connected — select an account"}
+        statuses["meta"] = {
+            "connected": True,
+            "account": selected_name or "Connected — select an account",
+            "token_expires_in_days": expiry_days,
+        }
     else:
         statuses["meta"] = {"connected": False, "error": "Not connected"}
 
@@ -143,10 +151,7 @@ async def list_google_accounts(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(AppSetting).where(AppSetting.user_id == current_user.id)
-    )
-    settings = {s.key: s.value for s in result.scalars().all() if s.value}
+    settings = await get_user_settings_dict(db, current_user.id)
     for key in [
         "GOOGLE_ADS_DEVELOPER_TOKEN", "GOOGLE_ADS_CLIENT_ID", "GOOGLE_ADS_CLIENT_SECRET",
         "GOOGLE_ADS_REFRESH_TOKEN", "GOOGLE_ADS_CUSTOMER_ID", "GOOGLE_ADS_LOGIN_CUSTOMER_ID",
@@ -169,18 +174,7 @@ async def select_google_account(
     if not customer_id:
         from fastapi import HTTPException
         raise HTTPException(status_code=400, detail="customer_id required")
-    result = await db.execute(
-        select(AppSetting).where(
-            AppSetting.user_id == current_user.id,
-            AppSetting.key == "GOOGLE_ADS_CUSTOMER_ID",
-        )
-    )
-    existing = result.scalar_one_or_none()
-    if existing:
-        existing.value = customer_id
-    else:
-        db.add(AppSetting(user_id=current_user.id, key="GOOGLE_ADS_CUSTOMER_ID", value=customer_id, is_secret=True))
-    await db.commit()
+    await upsert_user_setting(db, current_user.id, "GOOGLE_ADS_CUSTOMER_ID", customer_id, is_secret=True, commit=True)
     return {"ok": True, "selected": customer_id}
 
 

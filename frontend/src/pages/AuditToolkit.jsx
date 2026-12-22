@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import {
   TrendingUp, Activity, DollarSign, ShoppingBag, Award, Package,
   GitCompare, Image, Target, Play, XCircle, ChevronDown, ChevronUp,
+  Download, Ban, Check,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../api/client'
@@ -17,6 +18,11 @@ const SKILL_ICONS = {
   pmax_creative_asset_grader: Image,
   buyer_intent_keyword_filter: Target,
 }
+
+const NEGATIVE_ELIGIBLE_SKILLS = new Set([
+  'wasted_spend_finder',
+  'shopping_negative_term_catcher',
+])
 
 const TIER_LABELS = { 1: 'Core', 2: 'Deep Dive', 3: 'Advanced', 4: 'Research' }
 
@@ -39,31 +45,109 @@ function formatCell(key, value) {
   return String(value)
 }
 
-function FindingsTable({ findings }) {
+function exportFindingsCSV(skill, findings) {
+  if (!Array.isArray(findings) || findings.length === 0) return
+  const columns = Object.keys(findings[0]).filter((k) => k !== 'asset_labels')
+  const esc = (v) => {
+    const s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v)
+    return `"${s.replace(/"/g, '""')}"`
+  }
+  const lines = [
+    columns.map(esc).join(','),
+    ...findings.map((row) => columns.map((c) => esc(row[c])).join(',')),
+  ]
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `adpilot-audit-${skill}.csv`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function FindingsTable({ skill, findings }) {
+  const [addedTerms, setAddedTerms] = useState({})
+  const [addingTerm, setAddingTerm] = useState(null)
+  const [actionError, setActionError] = useState(null)
+
   if (!Array.isArray(findings) || findings.length === 0) {
     return <p className="text-sm text-ink-500 py-4 text-center">No findings for this run.</p>
   }
   const columns = Object.keys(findings[0]).filter((k) => k !== 'asset_labels')
+  const canAddNegative =
+    NEGATIVE_ELIGIBLE_SKILLS.has(skill) &&
+    columns.includes('search_term') &&
+    columns.includes('campaign_name')
+
+  async function handleAddNegative(row) {
+    const key = `${row.campaign_name}::${row.search_term}`
+    setAddingTerm(key)
+    setActionError(null)
+    try {
+      await api.addNegativeKeywords({
+        campaign_name: row.campaign_name,
+        keywords: [row.search_term],
+        match_type: 'PHRASE',
+      })
+      setAddedTerms((prev) => ({ ...prev, [key]: true }))
+    } catch (err) {
+      setActionError(err.message || 'Failed to add negative keyword.')
+    } finally {
+      setAddingTerm(null)
+    }
+  }
+
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="border-b border-white/10 text-left">
-            {columns.map((c) => (
-              <th key={c} className="px-3 py-2 text-xs font-medium text-ink-500 whitespace-nowrap">{humanize(c)}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {findings.map((row, i) => (
-            <tr key={i} className="border-b border-white/5 hover:bg-white/5">
+    <div className="space-y-2">
+      {actionError && (
+        <p className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+          {actionError}
+        </p>
+      )}
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b border-white/10 text-left">
               {columns.map((c) => (
-                <td key={c} className="px-3 py-2 text-ink-300 whitespace-nowrap">{formatCell(c, row[c])}</td>
+                <th key={c} className="px-3 py-2 text-xs font-medium text-ink-500 whitespace-nowrap">{humanize(c)}</th>
               ))}
+              {canAddNegative && (
+                <th className="px-3 py-2 text-xs font-medium text-ink-500 whitespace-nowrap">Action</th>
+              )}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {findings.map((row, i) => {
+              const termKey = `${row.campaign_name}::${row.search_term}`
+              const added = !!addedTerms[termKey]
+              return (
+                <tr key={i} className="border-b border-white/5 hover:bg-white/5">
+                  {columns.map((c) => (
+                    <td key={c} className="px-3 py-2 text-ink-300 whitespace-nowrap">{formatCell(c, row[c])}</td>
+                  ))}
+                  {canAddNegative && (
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <button
+                        onClick={() => handleAddNegative(row)}
+                        disabled={added || addingTerm === termKey}
+                        className={clsx(
+                          'inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors',
+                          added
+                            ? 'bg-green-500/15 text-green-400 cursor-default'
+                            : 'bg-red-500/10 text-red-400 hover:bg-red-500/20 disabled:opacity-50'
+                        )}
+                      >
+                        {added ? <Check size={12} /> : <Ban size={12} />}
+                        {added ? 'Added' : addingTerm === termKey ? 'Adding...' : 'Add Negative'}
+                      </button>
+                    </td>
+                  )}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   )
 }
@@ -71,10 +155,24 @@ function FindingsTable({ findings }) {
 function ResultPanel({ result }) {
   const summary = result.summary || {}
   const { search_totals, pmax_totals, recommendation, disclaimer, total_wasted_spend, ...rest } = summary
+  const hasFindings = Array.isArray(result.findings) && result.findings.length > 0
 
   return (
     <div className="mt-4 pt-4 border-t border-white/10 space-y-4">
-      {summary.summary && <p className="text-sm text-ink-300 leading-relaxed">{summary.summary}</p>}
+      <div className="flex items-start justify-between gap-3">
+        {summary.summary ? (
+          <p className="text-sm text-ink-300 leading-relaxed flex-1">{summary.summary}</p>
+        ) : <div className="flex-1" />}
+        {hasFindings && (
+          <button
+            onClick={() => exportFindingsCSV(result.skill, result.findings)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-ink-300 bg-white/5 hover:bg-white/10 border border-white/10 flex-shrink-0"
+          >
+            <Download size={12} />
+            CSV
+          </button>
+        )}
+      </div>
       {disclaimer && (
         <p className="text-xs text-ink-500 italic bg-white/5 rounded-lg px-3 py-2">{disclaimer}</p>
       )}
@@ -102,7 +200,7 @@ function ResultPanel({ result }) {
       {recommendation && (
         <p className="text-sm text-aurora-blue bg-aurora-blue/10 border border-aurora-blue/20 rounded-lg px-3 py-2">{recommendation}</p>
       )}
-      <FindingsTable findings={result.findings} />
+      <FindingsTable skill={result.skill} findings={result.findings} />
     </div>
   )
 }
